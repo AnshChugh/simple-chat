@@ -1,0 +1,146 @@
+#!/bin/bash
+
+CONFIG_FILE="$HOME/.chat_config"
+
+# --- Help Message ---
+show_help() {
+  echo "Usage: chat [options] [prompt]"
+  echo ""
+  echo "A command-line interface for a chat model."
+  echo ""
+  echo "Options:"
+  echo "  [prompt]              If provided, sends the prompt for a single response."
+  echo "  --list-models         Fetch available models and choose a new default."
+  echo "  --set-url <URL>       Set the base URL for the API (e.g., http://localhost:1234)."
+  echo "  -h, --help            Show this help message."
+  echo ""
+  echo "If no prompt or options are given, the script starts in interactive chat mode."
+}
+
+# --- Configuration ---
+
+# Default values
+DEFAULT_BASE_URL="http://192.168.0.106:1234"
+DEFAULT_MODEL="google/gemma-3-27b"
+
+# API paths
+COMPLETIONS_PATH="/v1/chat/completions"
+MODELS_PATH="/v1/models"
+
+# Function to save the current configuration
+save_config() {
+  if [ ! -f "$CONFIG_FILE" ]; then
+    echo "Creating new configuration file at $CONFIG_FILE"
+  fi
+  echo "BASE_URL=\"$BASE_URL\"" > "$CONFIG_FILE"
+  echo "MODEL=\"$MODEL\"" >> "$CONFIG_FILE"
+}
+
+# Load config from file, or set defaults
+if [ -f "$CONFIG_FILE" ]; then
+  source "$CONFIG_FILE"
+  # For backward compatibility, convert old API_URL to new BASE_URL
+  if [ -n "$API_URL" ]; then
+    BASE_URL="${API_URL%/v1/chat/completions}"
+    unset API_URL # remove the old variable from environment
+    save_config # resave config with the new variable name
+    echo "Configuration has been upgraded to use BASE_URL."
+  fi
+fi
+
+# Set defaults if variables are not loaded
+BASE_URL=${BASE_URL:-$DEFAULT_BASE_URL}
+MODEL=${MODEL:-$DEFAULT_MODEL}
+
+
+# --- Argument Parsing ---
+
+case "$1" in
+  -h|--help) 
+    show_help
+    exit 0
+    ;; 
+  --list-models)
+    MODELS_URL="$BASE_URL$MODELS_PATH"
+    echo "Fetching available models from $MODELS_URL..."
+    MODELS=$(curl -s "$MODELS_URL" | jq -r '.data[].id')
+
+    if [ -z "$MODELS" ]; then
+      echo "Error: Could not fetch models. Please check your URL."
+      exit 1
+    fi
+
+    echo "Please select the new default model:"
+    select model in $MODELS;
+    do
+      if [ -n "$model" ]; then
+        MODEL=$model
+        save_config
+        echo "Default model has been set to: $MODEL"
+        break
+      else
+        echo "Invalid selection. Exiting."
+        break
+      fi
+    done
+    exit 0
+    ;;
+  --set-url) 
+    if [ -z "$2" ]; then
+      echo "Error: Please provide a URL."
+      echo "Usage: chat --set-url <your_base_url>"
+      exit 1
+    fi
+    BASE_URL="$2"
+    save_config
+    echo "Base URL has been set to: $BASE_URL"
+    exit 0
+    ;; 
+esac
+
+# --- Main Chat Logic ---
+
+# If arguments are passed, use them as a single prompt
+if [ "$#" -gt 0 ]; then
+  prompt="$*"
+  response=$(curl -s -X POST -H "Content-Type: application/json" -d "{\"model\": \"$MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"$prompt\"}]}" "$BASE_URL$COMPLETIONS_PATH" | jq -r '.choices[0].message.content')
+  echo "$response"
+  exit 0
+fi
+
+# --- Interactive Mode ---
+
+# Display first-time use message if config doesn't exist
+if [ ! -f "$CONFIG_FILE" ]; then
+  echo "---"
+  echo "Config file not found. Using default values:"
+  echo "  - Base URL: $BASE_URL"
+  echo "  - Model: $MODEL"
+  echo "Use 'chat --set-url <URL>' or 'chat --list-models' to change them."
+  echo "---"
+  # Create the config file for the first time
+  save_config
+fi
+
+echo "Chatting with $MODEL (URL: $BASE_URL). Type 'exit' or 'quit' to end."
+CONVERSATION_HISTORY=""
+
+while true; do
+  read -p "You: " prompt
+
+  if [[ "$prompt" == "exit" || "$prompt" == "quit" ]]; then
+    break
+  fi
+
+  MESSAGES="[{\"role\": \"user\", \"content\": \"$prompt\"}]"
+  if [ -n "$CONVERSATION_HISTORY" ]; then
+    MESSAGES="[{\"role\": \"assistant\", \"content\": \"$CONVERSATION_HISTORY\"}, {\"role\": \"user\", \"content\": \"$prompt\"}]"
+  fi
+
+  response=$(curl -s -X POST -H "Content-Type: application/json" -d "{\"model\": \"$MODEL\", \"messages\": $MESSAGES}" "$BASE_URL$COMPLETIONS_PATH" | jq -r '.choices[0].message.content')
+
+  echo "Bot: $response"
+  CONVERSATION_HISTORY="$response"
+done
+
+echo "Session ended."
